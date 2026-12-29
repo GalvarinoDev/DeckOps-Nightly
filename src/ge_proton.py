@@ -17,6 +17,7 @@ CompatToolMapping written to:
     ~/.local/share/Steam/config/config.vdf
 """
 
+import filecmp
 import json
 import os
 import shutil
@@ -646,39 +647,124 @@ def _clone_with_symlinks(source_pfx_dir: str, dest_prefix_path: str,
         return False
 
 
-def _cleanup_sd_card_prefixes(appids: list[str], on_progress=None):
+# SD card libraries that can hold a prefix for a managed game
+_SD_COMPATDATA = [
+    "/run/media/deck/*/steamapps/compatdata",
+    "/run/media/deck/*/SteamLibrary/steamapps/compatdata",
+    "/run/media/mmcblk0p1/steamapps/compatdata",
+    "/run/media/mmcblk0p1/SteamLibrary/steamapps/compatdata",
+]
+
+_USER_DIR = os.path.join("pfx", "drive_c", "users", "steamuser")
+
+
+def _is_user_file(rel: str) -> bool:
+    """False for temp files and for Plutonium's own files, which come back on
+    install. rel is relative to the prefix's steamuser folder."""
+    from plutonium import _PLUT_USER_PARTS
+    parts = rel.split(os.sep)
+    if parts[:3] == ["AppData", "Local", "Temp"]:
+        return False
+    if parts[:3] == ["AppData", "Local", "Plutonium"]:
+        # Plutonium/storage/<game>/<part>/...
+        return parts[3:4] == ["storage"] and len(parts) > 6 and parts[5] in _PLUT_USER_PARTS
+    return True
+
+
+def _copy_user_files(sd_prefix: str, nvme_prefix: str, keep_dir: str) -> tuple[int, int]:
     """
-    Delete compatdata prefixes for managed appids on the SD card.
-    Prefixes live on NVMe for speed, so SD card copies are stale.
+    Copy the user's files (saves, profiles, configs) from an SD card prefix
+    to the internal one. Files already on the internal drive are never
+    overwritten: if the SD card has a different version, it goes to keep_dir.
+
+    Returns (copied, kept). Raises OSError if any file could not be copied.
+    """
+    def _fail(ex):
+        raise ex
+
+    src_root = os.path.join(sd_prefix, _USER_DIR)
+    if not os.path.isdir(src_root):
+        return 0, 0
+    copied = kept = 0
+    # os.walk skips folders it can't read unless onerror raises
+    for folder, dirs, files in os.walk(src_root, onerror=_fail):
+        links = [d for d in dirs if os.path.islink(os.path.join(folder, d))]
+        for name in files + links:
+            src = os.path.join(folder, name)
+            rel = os.path.relpath(src, src_root)
+            if not _is_user_file(rel):
+                continue
+            dst = os.path.join(nvme_prefix, _USER_DIR, rel)
+            if os.path.lexists(dst):
+                if os.path.islink(src) or (os.path.isfile(dst)
+                                           and filecmp.cmp(src, dst, shallow=False)):
+                    continue
+                dst = os.path.join(keep_dir, rel)
+                kept += 1
+            else:
+                copied += 1
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            # Through a temp name, so a full drive can't leave half a save behind
+            tmp = dst + ".deckops_tmp"
+            try:
+                shutil.copy2(src, tmp, follow_symlinks=False)
+                os.replace(tmp, dst)
+            finally:
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
+    return copied, kept
+
+
+def retire_sd_card_prefixes(appids, on_progress=None):
+    """
+    Move the user's files from the SD card prefixes for appids to the NVMe
+    ones, then replace each SD card prefix with a link to its NVMe prefix.
+    Steam looks for the prefix next to the game, so without the link a game
+    started from Steam would get a new one and not see its saves.
+
+    Call it after ensure_all_prefix_deps, with only the games DeckOps set up.
+    A prefix stays on the card as it was if there is no NVMe prefix to move to
+    or if any file fails to copy.
     """
     import glob
+    from datetime import datetime
+    from save_backup import BACKUP_ROOT
 
     prog = on_progress or (lambda *a: None)
-
-    sd_patterns = [
-        "/run/media/deck/*/steamapps/compatdata",
-        "/run/media/deck/*/SteamLibrary/steamapps/compatdata",
-        "/run/media/mmcblk0p1/steamapps/compatdata",
-        "/run/media/mmcblk0p1/SteamLibrary/steamapps/compatdata",
-    ]
-
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     cleaned = 0
-    for pattern in sd_patterns:
+
+    for pattern in _SD_COMPATDATA:
         for compat_dir in glob.glob(pattern):
-            for appid in appids:
-                prefix_dir = os.path.join(compat_dir, str(appid))
-                if os.path.isdir(prefix_dir):
-                    try:
-                        shutil.rmtree(prefix_dir)
-                        prog(f"  ✓ Removed SD card prefix for {appid}")
-                        cleaned += 1
-                    except Exception as ex:
-                        prog(f"  ⚠ Failed to remove SD card prefix {appid}: {ex}")
+            for appid in sorted({str(a) for a in appids}):
+                sd_prefix = os.path.join(compat_dir, appid)
+                nvme_prefix = _nvme_compatdata(appid)
+                if not os.path.isdir(sd_prefix):
+                    continue
+                # compatdata on the card can be a link to the internal drive
+                if os.path.realpath(sd_prefix) == os.path.realpath(nvme_prefix):
+                    continue
+                if not os.path.isdir(os.path.join(nvme_prefix, "pfx", "drive_c")):
+                    prog(f"  ⚠ {appid}: no prefix on internal storage, SD card prefix kept")
+                    continue
+                keep_dir = os.path.join(BACKUP_ROOT, "sd_card", stamp, appid)
+                try:
+                    copied, kept = _copy_user_files(sd_prefix, nvme_prefix, keep_dir)
+                    if copied:
+                        prog(f"  ✓ {appid}: moved {copied} user file(s) from the SD card")
+                    if kept:
+                        prog(f"  ⚠ {appid}: {kept} file(s) differ from internal storage, "
+                             f"SD card versions saved in {keep_dir}")
+                    shutil.rmtree(sd_prefix)
+                    os.symlink(nvme_prefix, sd_prefix)
+                    prog(f"  ✓ SD card prefix for {appid} now links to internal storage")
+                    cleaned += 1
+                except OSError as ex:
+                    _log.warning("SD card prefix %s not replaced: %s", sd_prefix, ex)
+                    prog(f"  ⚠ {appid}: SD card prefix not replaced: {ex}")
 
     if cleaned > 0:
-        prog(f"  ✓ Cleaned {cleaned} SD card prefix(es)")
-    else:
-        prog("  No SD card prefixes to clean up")
+        prog(f"  ✓ Moved {cleaned} SD card prefix(es) to internal storage")
 
 
 def ensure_all_prefix_deps(ge_version: str | None, prefix_paths: list[tuple[str, str]],
@@ -687,16 +773,15 @@ def ensure_all_prefix_deps(ge_version: str | None, prefix_paths: list[tuple[str,
     """
     Initialize and install dependencies for a list of game prefixes.
 
-    All prefixes go on NVMe for speed, and SD card prefixes for managed
-    appids are deleted. Each prefix's system32 and syswow64 are symlinks
+    All prefixes go on NVMe for speed (retire_sd_card_prefixes clears the SD
+    card ones afterwards). Each prefix's system32 and syswow64 are symlinks
     to one shared DLL copy, which cuts disk use from ~8GB to ~1.9GB.
 
     Flow:
       1. Set up the shared DLL folder from GE-Proton's default_pfx (once)
-      2. Delete SD card prefixes for managed appids
-      3. Move every prefix path to NVMe
-      4. Use the first prefix as donor. Initialize it with Proton if new
-      5. Clone the donor to the other prefixes with symlinked DLL folders
+      2. Move every prefix path to NVMe
+      3. Use the first prefix as donor. Initialize it with Proton if new
+      4. Clone the donor to the other prefixes with symlinked DLL folders
 
     prefix_paths: list of (label, compatdata_path) tuples
     on_progress:  optional callback(msg: str)
@@ -723,14 +808,7 @@ def ensure_all_prefix_deps(ge_version: str | None, prefix_paths: list[tuple[str,
     else:
         shared_available = True
 
-    # --- Step 2: delete SD card prefixes
-    prog("  Cleaning up SD card prefixes...")
-    _cleanup_sd_card_prefixes(
-        [str(a) for a in MANAGED_APPIDS],
-        on_progress=on_progress,
-    )
-
-    # --- Step 3: drop duplicates and move paths to NVMe
+    # --- Step 2: drop duplicates and move paths to NVMe
     seen_paths = {}
     unique_paths = []
     for label, compat_path in prefix_paths:
@@ -752,7 +830,7 @@ def ensure_all_prefix_deps(ge_version: str | None, prefix_paths: list[tuple[str,
 
     success = 0
 
-    # --- Step 4: prepare the donor prefix
+    # --- Step 3: prepare the donor prefix
     donor_label, donor_path = unique_paths[0]
     donor_pfx_dir = os.path.join(donor_path, "pfx")
     donor_exists = os.path.isdir(os.path.join(donor_pfx_dir, "drive_c"))
@@ -819,7 +897,7 @@ def ensure_all_prefix_deps(ge_version: str | None, prefix_paths: list[tuple[str,
                     success += 1
             return success
 
-    # --- Step 5: clone the donor to the other prefixes
+    # --- Step 4: clone the donor to the other prefixes
     for label, compat_path in unique_paths[1:]:
         dest_pfx = os.path.join(compat_path, "pfx")
         dest_exists = os.path.isdir(os.path.join(dest_pfx, "drive_c"))
