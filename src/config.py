@@ -30,8 +30,8 @@ DEFAULTS = {
     "first_run_complete": False,
     "os_type": None,             # "steamos", "bazzite", "cachyos", "armada", or "other_linux"
     "deck_model": None,          # "oled", "lcd", "other", or "steam_machine"
-    "other_device": None,         # resolution key for non-Deck devices and Steam Machine, e.g.
-                                  # "1920x1200", "1920x1200_144hz", "1920x1080", "1280x720"
+    "other_device": None,         # resolution key for non-Deck devices, PC and Steam Machine, e.g.
+                                  # "1920x1200", "1920x1200_144hz", "1920x1080", "1280x720", "1280x800" or "own"
     "other_device_type": None,    # device type for controller profile selection:
                                   # "legion_go", "legion_go_2", "legion_go_s", "2btn", "generic", "steam_machine"
     "gyro_mode":  None,          # "on", "off", "hold", or "toggle"
@@ -192,7 +192,7 @@ def get_other_device() -> str | None:
     """Returns the resolution key for Other and Steam Machine devices,
     e.g. '1920x1200', '1920x1080', or None.
 
-    Steam Machine stores the resolution the user picked here too.
+    PC and Steam Machine store the resolution the user picked here too.
     """
     return load().get("other_device")
 
@@ -200,8 +200,8 @@ def get_other_device() -> str | None:
 def set_other_device(device: str):
     """Save the resolution key, e.g. '1920x1200_144hz'.
 
-    Other devices get a preset per device. Steam Machine gets the one the
-    user picks on the resolution screen.
+    Other devices get a preset per device. PC and Steam Machine get the one
+    the user picks on the resolution screen.
     """
     config = load()
     config["other_device"] = device
@@ -237,12 +237,21 @@ def get_model_config_dir() -> str:
     LCD           -> 'LCD'
     Other         -> 'Other/<resolution>'  (e.g. 'Other/1920x1200')
     Steam Machine -> 'Other/<resolution>'  (user-picked, same assets as Other)
+    PC            -> 'Other/<resolution>'  (user-picked)
+
+    1280x800 uses the LCD folder, it's the same resolution at 60 Hz.
+    'own' starts at 1920x1080. It still needs configs, because they also turn
+    the controller on.
 
     Falls back to 'OLED' if deck_model is unset.
     """
     model = load().get("deck_model") or "oled"
     if model in ("other", "steam_machine"):
         device = load().get("other_device") or "1920x1200"
+        if device == "1280x800":
+            return "LCD"
+        if device == "own":
+            device = "1920x1080"
         return f"Other/{device}"
     return "OLED" if model == "oled" else "LCD"
 

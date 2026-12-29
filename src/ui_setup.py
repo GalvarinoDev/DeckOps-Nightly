@@ -627,16 +627,16 @@ class SetupFlowScreen(QWidget):
             self._show("_play_section")
 
     def _pick_resolution(self, resolution):
-        if self._is_steam_machine:
-            # Steam Machine keeps its resolution in other_device, which picks its config folder
+        if self._is_steam_machine or self._is_general_pc:
+            # These keep their resolution in other_device, which picks their config folder
             cfg.set_other_device(resolution)
+            if self._is_general_pc:
+                # Always on a monitor with an external controller, so the same as docked
+                cfg.set_play_mode("docked")
             self._finish()
             return
         cfg.set_docked_resolution(resolution)
-        if self._is_general_pc:
-            # PC already picked a controller, so we're done
-            self._finish()
-        elif not self._needs_primary_controller():
+        if not self._needs_primary_controller():
             # Docked SteamOS/CachyOS: ask for the external controller
             self._show("_docked_controller_section")
         else:
