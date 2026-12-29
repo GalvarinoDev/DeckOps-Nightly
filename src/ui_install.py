@@ -1475,7 +1475,7 @@ class _BaseInstallScreen(QWidget):
         self._phase("prefix")
         self._s.log.emit("Creating Proton prefixes and installing dependencies...")
         self._s.pulse_start.emit("Installing prefix dependencies")
-        from ge_proton import ensure_all_prefix_deps
+        from ge_proton import ensure_all_prefix_deps, retire_sd_card_prefixes
         from detect_games import GAMES as _GAMES_MAP
         dep_targets = []
         for key, gd, game in self.selected:
@@ -1501,6 +1501,15 @@ class _BaseInstallScreen(QWidget):
                 steam_root=self.steam_root,
             )
             self._s.log.emit(f"✓  Prefix dependencies: {done}/{len(dep_targets)} ready")
+            # Games in this run plus the ones set up before. Steam may have made
+            # an SD card prefix for those since.
+            sd_keys = [k for k, _, g in self.selected if g and k not in own_selected]
+            sd_keys += [k for k, e in cfg.get_setup_games().items()
+                        if e.get("source", "steam") == "steam"]
+            retire_sd_card_prefixes(
+                {_GAMES_MAP[k]["appid"] for k in sd_keys if k in _GAMES_MAP},
+                on_progress=lambda msg: self._s.log.emit(msg),
+            )
         self._s.pulse_stop.emit()
         _log_to_file("[BREADCRUMB] prefix deps done")
 
